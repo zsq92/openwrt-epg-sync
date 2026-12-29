@@ -1,0 +1,316 @@
+#!/bin/sh
+# rtp2httpd-epg-guard -- quality gate, rollback, GitHub sync and health status
+#
+# Wraps the existing /usr/bin/rtp2httpd-epg-update without altering its body.
+# Design notes (inspired by openwrt-epg-sync):
+#   1. coverage-driven scheduling: refresh only when remaining EPG hours are low
+#   2. one-command health check: `epg-guard status`
+#   3. warn-by-default + full degradation: new checks warn without blocking;
+#      catastrophic corruption always rolls back; manual `rollback` available
+#
+# Usage:
+#   rtp2httpd-epg-guard [run|force|status|rollback]
+# Cron:  */30 * * * * /usr/bin/rtp2httpd-epg-guard
+
+set -u
+
+BASE=/etc/rtp2httpd
+CONF=$BASE/epg-service.conf
+EPG=$BASE/epg.xml
+MAP=$BASE/idmap.tsv
+UP=/usr/bin/rtp2httpd-epg-update
+LOG=$BASE/epg-service.log
+STATEDIR=$BASE/epg_backups
+TOKENFILE=$BASE/epg-github.token
+
+load_conf() {
+	[ -f "$CONF" ] || { echo "config missing: $CONF" >&2; exit 2; }
+	. "$CONF"
+}
+
+log() {
+	echo "$(date '+%F %T') $*" >> "$LOG"
+	logger -t rtp2httpd-epg-guard "$*" 2>/dev/null
+}
+
+# Convert YYYYMMDDHHMMSS (local wall clock) to comparable epoch seconds.
+# Both current time and EPG timestamps use the same wall clock, so the UTC
+# offset cancels out in the difference. No `date -d <string>` dependency.
+ts_epoch() {
+	awk -v ts="$1" 'BEGIN {
+		if (length(ts) < 14) { print 0; exit }
+		y = substr(ts, 1, 4) + 0; mo = substr(ts, 5, 2) + 0; d = substr(ts, 7, 2) + 0
+		hh = substr(ts, 9, 2) + 0; mi = substr(ts, 11, 2) + 0; ss = substr(ts, 13, 2) + 0
+		days = 0
+		for (i = 1970; i < y; i++)
+			days += (i % 4 == 0 && (i % 100 != 0 || i % 400 == 0)) ? 366 : 365
+		split("31 28 31 30 31 30 31 31 30 31 30 31", md, " ")
+		for (i = 1; i < mo; i++) {
+			t = md[i]
+			if (i == 2 && (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) t = 29
+			days += t
+		}
+		days += d - 1
+		print days * 86400 + hh * 3600 + mi * 60 + ss
+	}'
+}
+
+# Print: channels \t programmes \t today_programmes \t today_channels \t max_stop
+metrics() {
+	awk -v today="$(date +%Y%m%d)" '
+	/^[[:space:]]*<channel id="/ { ch++; next }
+	/^[[:space:]]*<programme / {
+		progs++
+		cid = ""
+		if (match($0, /channel="[^"]*"/)) cid = substr($0, RSTART + 9, RLENGTH - 10)
+		if (match($0, /start="[0-9]+/)) {
+			st = substr($0, RSTART + 7, 14)
+			if (substr(st, 1, 8) == today) {
+				tp++
+				if (cid != "") tch[cid] = 1
+			}
+		}
+		if (match($0, /stop="[0-9]+/)) {
+			sp = substr($0, RSTART + 6, 14)
+			if (sp > maxsp) maxsp = sp
+		}
+	}
+	END {
+		ntc = 0
+		for (k in tch) ntc++
+		print ch + 0 "\t" progs + 0 "\t" tp + 0 "\t" ntc "\t" maxsp
+	}' "$1"
+}
+
+md5of() { md5sum "$1" | cut -d' ' -f1; }
+
+restart_service() {
+	if pidof rtp2httpd >/dev/null 2>&1; then
+		/etc/init.d/rtp2httpd restart >/dev/null 2>&1
+	fi
+}
+
+backup_current() {
+	mkdir -p "$STATEDIR" || return 1
+	cur=$(md5of "$EPG")
+	last=$(ls -1 "$STATEDIR"/epg-*.xml 2>/dev/null | sort | tail -1)
+	if [ -n "$last" ] && [ -f "$last" ] && [ "$(md5of "$last")" = "$cur" ]; then
+		return 0
+	fi
+	ts=$(date +%Y%m%d%H%M%S)
+	cp -p "$EPG" "$STATEDIR/epg-$ts.xml" || return 1
+	[ -f "$MAP" ] && cp -p "$MAP" "$STATEDIR/idmap-$ts.tsv"
+	# prune to KEEP_BACKUPS
+	files=$(ls -1 "$STATEDIR"/epg-*.xml 2>/dev/null | sort)
+	n=$(printf '%s\n' "$files" | grep -c .)
+	while [ "$n" -gt "${KEEP_BACKUPS:-3}" ]; do
+		old=$(printf '%s\n' "$files" | head -1)
+		[ -n "$old" ] && rm -f "$old"
+		oldts=$(basename "$old" .xml)
+		[ -n "$oldts" ] && rm -f "$STATEDIR/idmap-${oldts#epg-}.tsv"
+		files=$(printf '%s\n' "$files" | tail -n +2)
+		n=$((n - 1))
+	done
+	return 0
+}
+
+do_rollback() {
+	reason=${1:-manual}
+	target=$(ls -1 "$STATEDIR"/epg-*.xml 2>/dev/null | sort | tail -1)
+	if [ -z "$target" ] || [ ! -s "$target" ]; then
+		log "ERROR rollback failed: no usable backup"
+		return 1
+	fi
+	cp -f "$target" "$EPG" || return 1
+	chmod 644 "$EPG"
+	ts=$(basename "$target" .xml)
+	[ -f "$STATEDIR/idmap-${ts#epg-}.tsv" ] && cp -f "$STATEDIR/idmap-${ts#epg-}.tsv" "$MAP"
+	restart_service
+	log "ROLLBACK to $(basename "$target") reason=$reason"
+	return 0
+}
+
+push_github() {
+	[ "${PUSH_GITHUB:-0}" = "1" ] || return 0
+	if [ ! -f "$TOKENFILE" ]; then
+		log "WARN github push skipped: token missing"
+		return 0
+	fi
+	cur=$(md5of "$EPG")
+	[ "$cur" = "$(cat "$STATEDIR/.last_push" 2>/dev/null)" ] && {
+		log "github push skipped: unchanged"
+		return 0
+	}
+	gz=/tmp/epg-guard-push.xml.gz
+	b64=/tmp/epg-guard-b64.txt
+	pl=/tmp/epg-guard-payload.json
+	gzip -9 -n -c "$EPG" > "$gz" || return 1
+	base64 -w0 "$gz" > "$b64" || { rm -f "$gz"; return 1; }
+	tok=$(cat "$TOKENFILE")
+	sha=$(curl -fsSL -m 40 \
+		-H "Authorization: Bearer $tok" \
+		-H "Accept: application/vnd.github+json" \
+		"https://api.github.com/repos/$REPO/contents/$FILE_IN_REPO?ref=$BRANCH" \
+		| tr ',' '\n' | grep '"sha"' | head -1 | cut -d'"' -f4)
+	if [ -z "$sha" ]; then
+		log "WARN github push failed: cannot read remote sha"
+		rm -f "$gz" "$b64"
+		return 1
+	fi
+	{
+		printf '{"message":"epg.xml.gz: auto sync from rtp2httpd guard","branch":"%s","content":"' "$BRANCH"
+		cat "$b64"
+		printf '","sha":"%s"}' "$sha"
+	} > "$pl"
+	resp=$(curl -fsSL -m 180 -X PUT \
+		-H "Authorization: Bearer $tok" \
+		-H "Accept: application/vnd.github+json" \
+		-H "Content-Type: application/json" \
+		--data-binary @"$pl" \
+		"https://api.github.com/repos/$REPO/contents/$FILE_IN_REPO" 2>&1)
+	rc=$?
+	if [ "$rc" = "0" ]; then
+		echo "$cur" > "$STATEDIR/.last_push"
+		echo "$(date '+%F %T') ok" > "$STATEDIR/.last_push_info"
+		log "github push ok: $(wc -c < "$gz") bytes gz, branch=$BRANCH"
+		rm -f "$gz" "$b64" "$pl"
+		return 0
+	fi
+	log "WARN github push failed rc=$rc: $(printf '%s' "$resp" | head -c 180)"
+	rm -f "$gz" "$b64" "$pl"
+	return 1
+}
+
+do_status() {
+	if [ ! -s "$EPG" ]; then
+		echo "EPG MISSING | run 'rtp2httpd-epg-guard force'"
+		return 1
+	fi
+	set -- $(metrics "$EPG")
+	ch=$1; progs=$2; tp=$3; ntc=$4; maxsp=$5
+	now=$(ts_epoch "$(date +%Y%m%d%H%M%S)")
+	end=$(ts_epoch "${maxsp:-0}")
+	remain=$(( (end - now) / 3600 ))
+	base=$(cat "$STATEDIR/.baseline" 2>/dev/null)
+	drop=0
+	if [ -n "${base:-}" ] && [ "$base" -gt 0 ]; then
+		drop=$(( (base - progs) * 100 / base ))
+	fi
+	lastts=$(date -r "$EPG" '+%m-%d %H:%M' 2>/dev/null || echo unknown)
+	gh=$(cat "$STATEDIR/.last_push_info" 2>/dev/null || echo never)
+	warnings=""
+	if [ "$progs" -lt "${MIN_PROGRAMMES:-0}" ]; then warnings="${warnings} low_progs"; fi
+	if [ "$ch" -lt "${MIN_CHANNELS:-0}" ]; then warnings="${warnings} low_channels"; fi
+	if [ "$tp" -lt "${MIN_TODAY_PROGRAMMES:-0}" ]; then warnings="${warnings} low_today"; fi
+	if [ "$ntc" -lt "${MIN_TODAY_CHANNELS:-0}" ]; then warnings="${warnings} low_today_channels"; fi
+	if [ "$remain" -lt "${REFRESH_THRESHOLD_HOURS:-0}" ]; then warnings="${warnings} low_coverage"; fi
+	if [ -z "$warnings" ]; then warnings="none"; fi
+	printf 'EPG %s | remain=%sh | progs=%s (base=%s,drop=%s%%) | ch=%s | today=%s/%s | file=%s | gh=%s | warn=%s\n' \
+		"$( [ "${warnings}" = "none" ] && echo OK || echo WARN )" \
+		"$remain" "$progs" "${base:-?}" "$drop" "$ch" "$tp" "$ntc" "$lastts" "$gh" "$warnings"
+	return 0
+}
+
+do_run() {
+	force=${1:-0}
+	[ -x "$UP" ] || { log "ERROR updater missing: $UP"; exit 2; }
+
+	# --- 1. coverage-driven scheduling --------------------------------------
+	if [ "$force" != "1" ] && [ -s "$EPG" ]; then
+		set -- $(metrics "$EPG")
+		maxsp=$5
+		now=$(ts_epoch "$(date +%Y%m%d%H%M%S)")
+		end=$(ts_epoch "${maxsp:-0}")
+		remain=$(( (end - now) / 3600 ))
+		last_run=$(cat "$STATEDIR/.last_run" 2>/dev/null || echo 0)
+		elapsed=$(( now - last_run ))
+		if [ "$remain" -ge "$REFRESH_THRESHOLD_HOURS" ] && [ "$elapsed" -lt "$((MAX_INTERVAL_HOURS * 3600))" ]; then
+			log "skip: coverage ${remain}h >= ${REFRESH_THRESHOLD_HOURS}h (age $((elapsed / 3600))h)"
+			return 0
+		fi
+		if [ "$elapsed" -lt "$((MIN_INTERVAL_HOURS * 3600))" ]; then
+			log "skip: min interval ${MIN_INTERVAL_HOURS}h not reached (age $((elapsed / 3600))h)"
+			return 0
+		fi
+	fi
+
+	# --- 2. baseline + backup -----------------------------------------------
+	if [ -s "$EPG" ]; then
+		set -- $(metrics "$EPG")
+		BASE_PROGS=$2
+		todaych=$(date +%Y%m%d)
+		backup_current || { log "ERROR backup failed"; exit 1; }
+	else
+		BASE_PROGS=0
+		mkdir -p "$STATEDIR"
+	fi
+
+	# --- 3. run existing updater --------------------------------------------
+	log "start update (force=$force)"
+	"$UP" >> "$LOG" 2>&1
+	up_rc=$?
+	if [ "$up_rc" != "0" ]; then
+		log "ERROR updater failed rc=$up_rc"
+		[ "${ENFORCE:-0}" = "1" ] && do_rollback "updater_failed"
+		return 1
+	fi
+
+	# --- 4. structural / catastrophic check ---------------------------------
+	crit=""
+	if [ ! -s "$EPG" ]; then crit="empty_file";
+	elif ! grep -q '<tv' "$EPG" || ! tail -n 5 "$EPG" | grep -q '</tv>'; then crit="broken_xml";
+	fi
+	if [ -z "$crit" ]; then
+		set -- $(metrics "$EPG")
+		ch=$1; progs=$2; tp=$3; ntc=$4; maxsp=$5
+		if [ "$ch" -lt 10 ] || [ "$progs" -lt 1000 ] || [ -z "$maxsp" ]; then
+			crit="too_few_records(ch=$ch,progs=$progs,maxstop=${maxsp:-none})"
+		fi
+	fi
+	if [ -n "$crit" ]; then
+		log "CRITICAL $crit -- auto rollback"
+		do_rollback "$crit"
+		return 1
+	fi
+
+	# --- 5. warning checks (non-blocking by default) ------------------------
+	warn=""
+	if [ "$progs" -lt "$MIN_PROGRAMMES" ]; then warn="${warn} low_progs($progs<$MIN_PROGRAMMES)"; fi
+	if [ "$ch" -lt "$MIN_CHANNELS" ]; then warn="${warn} low_channels($ch<$MIN_CHANNELS)"; fi
+	if [ "$tp" -lt "$MIN_TODAY_PROGRAMMES" ]; then warn="${warn} low_today($tp<$MIN_TODAY_PROGRAMMES)"; fi
+	if [ "$ntc" -lt "$MIN_TODAY_CHANNELS" ]; then warn="${warn} low_today_channels($ntc<$MIN_TODAY_CHANNELS)"; fi
+	drop=0
+	if [ "$BASE_PROGS" -gt 0 ]; then
+		drop=$(( (BASE_PROGS - progs) * 100 / BASE_PROGS ))
+		if [ "$drop" -gt "$MAX_DROP_PERCENT" ]; then warn="${warn} big_drop(${drop}%>$MAX_DROP_PERCENT%)"; fi
+	fi
+	now=$(ts_epoch "$(date +%Y%m%d%H%M%S)")
+	end=$(ts_epoch "$maxsp")
+	remain=$(( (end - now) / 3600 ))
+	if [ "$remain" -lt "$REFRESH_THRESHOLD_HOURS" ]; then warn="${warn} low_coverage(${remain}h)"; fi
+
+	if [ -n "$warn" ]; then
+		log "WARN$warn"
+		if [ "${ENFORCE:-0}" = "1" ]; then
+			log "ENFORCE=1 -- rolling back"
+			do_rollback "quality_warn"
+			return 1
+		fi
+	else
+		log "quality OK: ch=$ch progs=$progs today=$tp/$ntc remain=${remain}h drop=${drop}%"
+	fi
+
+	echo "$progs" > "$STATEDIR/.baseline"
+	echo "$(ts_epoch "$(date +%Y%m%d%H%M%S)")" > "$STATEDIR/.last_run"
+	push_github
+	return 0
+}
+
+load_conf
+case "${1:-run}" in
+	run)      do_run 0 ;;
+	force)    do_run 1 ;;
+	status)   do_status ;;
+	rollback) do_rollback "${2:-manual}" ;;
+	*)        echo "usage: $0 [run|force|status|rollback]" >&2; exit 2 ;;
+esac
